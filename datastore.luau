@@ -28,6 +28,7 @@ __defs["body/body"] = function(require)
 --   proxy   = Uhhhhhh-style hidden humanoid (real world collision)
 --   virtual = Patchma-style raycast + gravity (no instances, no wall collision)
 
+local Util = require("core/util")
 local Virtual = require("body/virtual")
 local Proxy = require("body/proxy")
 
@@ -46,6 +47,7 @@ function Body.new(cfg, deps, startCF)
 	self.hipHeight = cfg.HipHeight
 	self.mode = cfg.Mode
 	self.impl = nil
+	self.Recreated = Util.Signal.new()
 	self:_create(self.mode, startCF)
 	return self
 end
@@ -79,6 +81,12 @@ function Body:SetMode(mode)
 	local cf = self.impl.CF
 	self.impl:Destroy()
 	self:_create(mode, cf)
+	self.Recreated:Fire()
+end
+
+-- parts of the body that can collide with the world (root first); empty for the virtual body
+function Body:GetCollisionParts()
+	return self.impl.parts or {}
 end
 
 function Body:SetWalkSpeed(n)
@@ -348,6 +356,115 @@ function CameraRig:Destroy()
 end
 
 return CameraRig
+end
+
+__defs["body/ghost"] = function(require)
+-- body/ghost.lua
+-- Keeps the proxy from colliding with the player's own dead body, hats and
+-- everything else of the real character (important with Body Follow, which
+-- parks the real root part exactly on the proxy).
+-- Two layers, because the engine and the humanoid re-enable CanCollide on a
+-- dead character:
+--   * CanCollide is forced off right before the humanoid update (PreAnimation)
+--     and right before every physics step (PreSimulation), like Uhhhhhh's
+--     anti-fling does
+--   * NoCollisionConstraints between the proxy root and every real part, which
+--     do not depend on that flag at all
+
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+
+local Ghost = {}
+Ghost.__index = Ghost
+
+-- getProxyParts() -> list of the proxy's parts, root first (may be empty)
+function Ghost.new(maid, getProxyParts)
+	local self = setmetatable({}, Ghost)
+	self.player = Players.LocalPlayer
+	self.getProxyParts = getProxyParts
+	self.constraints = {}
+	self.enabled = true
+	local function step()
+		self:_enforce()
+	end
+	maid:Give(RunService.PreAnimation:Connect(step))
+	maid:Give(RunService.PreSimulation:Connect(step))
+	maid:Give(function()
+		self:Destroy()
+	end)
+	return self
+end
+
+function Ghost:_enforce()
+	if not self.enabled then
+		return
+	end
+	local char = self.player.Character
+	if not char then
+		return
+	end
+	local kids = char:GetChildren()
+	for i = 1, #kids do
+		local v = kids[i]
+		if v:IsA("BasePart") then
+			if v.CanCollide then
+				v.CanCollide = false
+			end
+		elseif v:IsA("Accoutrement") then
+			local h = v:FindFirstChild("Handle")
+			if h and h:IsA("BasePart") and h.CanCollide then
+				h.CanCollide = false
+			end
+		end
+	end
+end
+
+function Ghost:_clear()
+	for i = 1, #self.constraints do
+		local c = self.constraints[i]
+		if c.Parent then
+			c:Destroy()
+		end
+	end
+	table.clear(self.constraints)
+end
+
+-- (re)build the constraints for the current real character and proxy
+function Ghost:Rebuild()
+	self:_clear()
+	local char = self.player.Character
+	local proxyParts = self.getProxyParts()
+	if not self.enabled or not char or #proxyParts == 0 then
+		return
+	end
+	local root = proxyParts[1]
+	local function add(part)
+		local c = Instance.new("NoCollisionConstraint")
+		c.Part0 = root
+		c.Part1 = part
+		c.Parent = root
+		self.constraints[#self.constraints + 1] = c
+	end
+	local kids = char:GetChildren()
+	for i = 1, #kids do
+		local v = kids[i]
+		if v:IsA("BasePart") then
+			add(v)
+		elseif v:IsA("Accoutrement") then
+			local h = v:FindFirstChild("Handle")
+			if h and h:IsA("BasePart") then
+				add(h)
+			end
+		end
+	end
+end
+
+function Ghost:Destroy()
+	self.enabled = false
+	self:_clear()
+end
+
+return Ghost
 end
 
 __defs["body/input"] = function(require)
@@ -1500,10 +1617,15 @@ function Claim:_stepEntry(e, index, count, dt, now)
 		e.LastPos = h.Position
 		return
 	end
-	if #h:GetJoints() > 0 then
-		e.State = "Attached"
-		e.LastPos = h.Position
-		return
+	-- joints are only re-checked a few times a second once we own the hat
+	local st0 = e.State
+	if (st0 ~= "Owned" and st0 ~= "Claiming") or now >= (e.NextJointCheck or 0) then
+		e.NextJointCheck = now + 0.25
+		if #h:GetJoints() > 0 then
+			e.State = "Attached"
+			e.LastPos = h.Position
+			return
+		end
 	end
 
 	local cfg = self.cfg
@@ -1572,6 +1694,9 @@ end
 -- Stage 2: park the real root part on a hat we do not own, so the engine
 -- sees our character right next to it and can hand ownership back.
 function Claim:_stepReclaim(now)
+	if self.deps.isSpawning and self.deps.isSpawning() then
+		return
+	end
 	local rc = self.cfg.Reclaim
 	local s = self.stage2
 	local root = nil
@@ -1947,7 +2072,7 @@ __defs["core/config"] = function(require)
 local Config = {}
 
 Config.Defaults = {
-	Version = "0.3.0-rig",
+	Version = "0.4.0-claimfirst",
 
 	Claim = {
 		SimRadiusPerPlayer = 1000,
@@ -1980,7 +2105,7 @@ Config.Defaults = {
 			LostMaxVelY = 25,
 			MaxFramesPerAttempt = 90,
 			Cooldown = 1,
-			BodyFollow = false,    -- keep the real root part near the formation anchor
+			BodyFollow = true,     -- keep the real root part on the player (ownership follows proximity)
 		},
 	},
 
@@ -1993,6 +2118,17 @@ Config.Defaults = {
 		SettleMax = 0.6,           -- ...but we never wait longer than this
 		DisableCharScripts = true,
 		AutoRestartOnRespawn = true,
+		SpawnNear = {              -- Patchma's respawntp = 1: the new real body appears around the player
+			Enabled = true,
+			Wait = 0.1,            -- seconds the body is held there before the joints break (Patchma: 0.3)
+			Range = 32,            -- random offset on X and Z
+			MinDistance = 10,      -- keep this far from the player and from other players
+		},
+	},
+
+	Frame = {
+		SolveBudgetMs = 4,         -- animation work (modes, skeleton) above this average gets throttled...
+		MaxSkip = 3,               -- ...by skipping up to this many frames between solves; the claim never skips
 	},
 
 	Physics = {
@@ -2604,7 +2740,7 @@ local function pickParent()
 	return Players.LocalPlayer:WaitForChild("PlayerGui")
 end
 
--- opts = { maid, claim, actions = { { text = fn, run = fn }, ... }, version, getBodyInfo = fn }
+-- opts = { maid, claim, actions = { { text = fn, run = fn }, ... }, version, getBodyInfo = fn, getPerf = fn }
 function Overlay.new(opts)
 	local maid = opts.maid
 	local claim = opts.claim
@@ -2669,26 +2805,28 @@ function Overlay.new(opts)
 	local summary = makeLabel(3, 30, 12)
 	local bodyLabel = makeLabel(4, 30, 12)
 	bodyLabel.TextColor3 = Color3.fromRGB(170, 215, 255)
+	local perfLabel = makeLabel(5, 14, 11)
+	perfLabel.TextColor3 = Color3.fromRGB(150, 150, 165)
 
 	local rowsFrame = Instance.new("Frame")
 	rowsFrame.BackgroundTransparency = 1
 	rowsFrame.AutomaticSize = Enum.AutomaticSize.Y
 	rowsFrame.Size = UDim2.new(1, 0, 0, 0)
-	rowsFrame.LayoutOrder = 5
+	rowsFrame.LayoutOrder = 6
 	rowsFrame.Parent = root
 	local rowsLayout = Instance.new("UIListLayout")
 	rowsLayout.SortOrder = Enum.SortOrder.LayoutOrder
 	rowsLayout.Parent = rowsFrame
 	local rowLabels = {}
 
-	local logLabel = makeLabel(6, 84, 11)
+	local logLabel = makeLabel(7, 84, 11)
 	logLabel.TextColor3 = Color3.fromRGB(170, 170, 185)
 
 	local buttonsFrame = Instance.new("Frame")
 	buttonsFrame.BackgroundTransparency = 1
 	buttonsFrame.AutomaticSize = Enum.AutomaticSize.Y
 	buttonsFrame.Size = UDim2.new(1, 0, 0, 0)
-	buttonsFrame.LayoutOrder = 7
+	buttonsFrame.LayoutOrder = 8
 	buttonsFrame.Parent = root
 	local grid = Instance.new("UIGridLayout")
 	grid.CellSize = UDim2.new(0.5, -3, 0, 24)
@@ -2744,6 +2882,12 @@ function Overlay.new(opts)
 		bodyLabel.Text = string.format(
 			"mode: %s   state: %s   physics: %s\nspeed %g  jump %g  hip %.1f  zoom %.1f%s",
 			info.modeName, info.state, info.mode, info.walk, info.jump, info.hip, info.zoom, info.lock
+		)
+
+		local perf = opts.getPerf()
+		perfLabel.Text = string.format(
+			"fps %d   claim %.2f ms   solve %.2f ms   solve-skip %d",
+			math.floor(perf.fps + 0.5), perf.claim, perf.solve, perf.skip
 		)
 
 		local entries = claim.entries
@@ -2812,6 +2956,13 @@ __defs["init"] = function(require)
 -- init.lua
 -- Wires config, input, camera, body, skeleton, binder, modes, claim core,
 -- start-up strategies and the test harness together.
+--
+-- Frame order (one Heartbeat handler, on purpose): the claim write goes FIRST
+-- every frame using the last solved pose re-based onto the body's current
+-- position; the heavy animation work (binder, modes, skeleton) runs after it
+-- inside a time budget. Luau is single threaded - extra connections or
+-- task.spawn do not run in parallel, and Actors cannot write CFrame/velocity -
+-- so ordering plus a budget is the way to keep mode workload from delaying it.
 
 local Util = require("core/util")
 local Config = require("core/config")
@@ -2821,6 +2972,7 @@ local Netless = require("claim/netless")
 local Input = require("body/input")
 local CameraRig = require("body/camera")
 local Body = require("body/body")
+local Ghost = require("body/ghost")
 local Skeleton = require("skeleton/skeleton")
 local Binder = require("skeleton/binder")
 local Rigs = require("data/rigs")
@@ -2850,6 +3002,8 @@ function M.start(userCfg)
 	local api = {}
 	local overlay = nil
 	local body = nil
+	local spawnUntil = 0
+	local currentRootCF = CFrame.new()
 
 	local function getRoot()
 		local ch = player.Character
@@ -2892,6 +3046,12 @@ function M.start(userCfg)
 	maid:Give(function()
 		body:Destroy()
 	end)
+	local ghost = Ghost.new(maid, function()
+		return body:GetCollisionParts()
+	end)
+	maid:Give(body.Recreated:Connect(function()
+		ghost:Rebuild()
+	end))
 
 	----------------------------------------------------------------
 	-- death effects: health bar + red hurt overlay
@@ -2936,19 +3096,6 @@ function M.start(userCfg)
 		end
 	end
 
-	-- the real (dead) body must never push the proxy around
-	local function ghostReal()
-		local ch = player.Character
-		if not ch then
-			return
-		end
-		for _, v in ipairs(ch:GetChildren()) do
-			if v:IsA("BasePart") and v.CanCollide then
-				v.CanCollide = false
-			end
-		end
-	end
-
 	----------------------------------------------------------------
 	-- claim core + formations
 	----------------------------------------------------------------
@@ -2966,6 +3113,9 @@ function M.start(userCfg)
 		end,
 		getLTM = function()
 			return camRig.LTM
+		end,
+		isSpawning = function()
+			return os.clock() < spawnUntil
 		end,
 	})
 	local driver = Driver.new(cfg.Harness, body)
@@ -3011,11 +3161,11 @@ function M.start(userCfg)
 	local targets = cfg.Targets
 	local formationProvider = driver:GetProvider()
 	local function rigProvider(entry, index, count, now)
-		local b = entry.Binding
-		if not b then
+		local rel = entry.RelCF
+		if not rel or not entry.Binding then
 			return nil
 		end
-		return b.Part.CF, body:GetVelocity()
+		return currentRootCF * rel, body:GetVelocity()
 	end
 	local function applyTargets()
 		if targets == "formation" then
@@ -3029,6 +3179,48 @@ function M.start(userCfg)
 	----------------------------------------------------------------
 	-- character bring-up (initial character and every respawn)
 	----------------------------------------------------------------
+	local function away(v)
+		if v.Magnitude < 0.001 then
+			return Vector3.new(3, 0, 0)
+		end
+		return v.Unit * 3
+	end
+
+	-- Patchma's respawntp = 1: a random spot around the player (same height), pushed
+	-- outward until it is clear of the player and of every other player
+	local function pickSpawnPos(sn)
+		local base = body:GetPosition()
+		local range = math.floor(sn.Range)
+		local pos = base + Vector3.new(math.random(-range, range), 0, math.random(-range, range))
+		local dir = nil
+		for _ = 1, 30 do
+			local crowded = false
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= player and plr.Character then
+					local r = plr.Character:FindFirstChild("HumanoidRootPart")
+					if r then
+						local diff = Vector3.new(pos.X - r.Position.X, 0, pos.Z - r.Position.Z)
+						if diff.Magnitude < sn.MinDistance then
+							crowded = true
+							dir = dir or away(diff)
+							pos = pos + dir
+						end
+					end
+				end
+			end
+			local own = Vector3.new(pos.X - base.X, 0, pos.Z - base.Z)
+			if own.Magnitude < sn.MinDistance then
+				crowded = true
+				dir = dir or away(own)
+				pos = pos + dir
+			end
+			if not crowded then
+				break
+			end
+		end
+		return pos
+	end
+
 	local token = 0
 	local function bringUp(char)
 		if not char then
@@ -3038,22 +3230,45 @@ function M.start(userCfg)
 		local myToken = token
 		hideHealth()
 		task.spawn(function()
+			local function alive()
+				return running and myToken == token and char.Parent ~= nil
+			end
 			local hum = char:WaitForChild("Humanoid", 10)
 			if not hum then
 				return
 			end
+			local rootPart = char:WaitForChild("HumanoidRootPart", 5)
 			if cfg.Start.ScanDelay > 0 then
 				task.wait(cfg.Start.ScanDelay)
 			end
-			if not running or myToken ~= token then
+			if not alive() then
 				return
 			end
+
+			-- the new real body appears around the player instead of at the map's spawn,
+			-- so the freed hats are already close to where they have to go
+			local sn = cfg.Start.SpawnNear
+			local holdCF = nil
+			if sn.Enabled and rootPart then
+				holdCF = CFrame.new(pickSpawnPos(sn)) * body:GetCF().Rotation
+				spawnUntil = os.clock() + sn.Wait + cfg.Start.SettleMax + 0.5
+			end
+			local function hold()
+				if holdCF and rootPart.Parent then
+					rootPart.CFrame = holdCF
+					rootPart.AssemblyLinearVelocity = Vector3.zero
+					rootPart.AssemblyAngularVelocity = Vector3.zero
+				end
+			end
+			hold()
+
 			claim:Track(char)
 			-- wait (frame by frame) until the accessory list has settled
 			local t0 = os.clock()
 			local stable = 0
 			local last = -1
-			while os.clock() - t0 < cfg.Start.SettleMax do
+			while os.clock() - t0 < cfg.Start.SettleMax and alive() do
+				hold()
 				local n = #claim:GetHandles()
 				if n > 0 and n == last then
 					stable = stable + 1
@@ -3066,9 +3281,24 @@ function M.start(userCfg)
 				end
 				task.wait()
 			end
-			if not running or myToken ~= token then
+
+			-- keep the body there a moment so the server sees it before the joints break
+			if holdCF then
+				local untilTime = os.clock() + sn.Wait
+				repeat
+					hold()
+					task.wait()
+				until os.clock() >= untilTime or not alive()
+				if rootPart.Parent then
+					local d = (rootPart.Position - body:GetPosition()).Magnitude
+					claim:_log(string.format("real body spawned %.0f studs from the player", d))
+				end
+			end
+			spawnUntil = 0
+			if not alive() then
 				return
 			end
+
 			local startCtx = {
 				char = char,
 				cfg = cfg.Start,
@@ -3078,11 +3308,10 @@ function M.start(userCfg)
 				log = function(msg)
 					claim:_log(msg)
 				end,
-				isAlive = function()
-					return running and myToken == token and char.Parent ~= nil
-				end,
+				isAlive = alive,
 			}
 			Start.run(startCtx)
+			ghost:Rebuild()
 
 			-- accessories that arrive after the kill are welded to the dead head: free them too
 			local sweepUntil = os.clock() + 2
@@ -3116,14 +3345,50 @@ function M.start(userCfg)
 	maid:Give(function()
 		RunService:UnbindFromRenderStep(renderName)
 	end)
+	local perf = { fps = 60, claim = 0, solve = 0, skip = 0 }
+	local solveAccum = 0
+	local solveSkip = 0
 	maid:Give(RunService.Heartbeat:Connect(function(dt)
 		body:Step(dt)
-		skeleton:SetRoot(body:GetCF())
-		binder:Step(claim.entries)
-		modes:Update(dt)
-		skeleton:Refresh()
-		ghostReal()
+		local rootCF = body:GetCF()
+		currentRootCF = rootCF
+
+		-- 1) the claim write goes first, every frame, from the last solved pose re-based
+		--    onto the body's CURRENT position: nothing below can delay it
+		local c0 = os.clock()
 		claim:Step(dt)
+		local c1 = os.clock()
+		perf.claim = perf.claim + ((c1 - c0) * 1000 - perf.claim) * 0.1
+
+		-- 2) animation solve (binder, modes, skeleton) inside a time budget
+		solveAccum = solveAccum + dt
+		if solveSkip > 0 then
+			solveSkip = solveSkip - 1
+		else
+			skeleton:SetRoot(rootCF)
+			binder:Step(claim.entries)
+			modes:Update(solveAccum)
+			skeleton:Refresh()
+			local inv = rootCF:Inverse()
+			local entries = claim.entries
+			for i = 1, #entries do
+				local e = entries[i]
+				local b = e.Binding
+				if b then
+					e.RelCF = inv * b.Part.CF
+				end
+			end
+			solveAccum = 0
+			local ms = (os.clock() - c1) * 1000
+			perf.solve = perf.solve + (ms - perf.solve) * 0.1
+			if perf.solve > cfg.Frame.SolveBudgetMs then
+				solveSkip = math.min(cfg.Frame.MaxSkip, math.floor(perf.solve / cfg.Frame.SolveBudgetMs))
+			end
+		end
+		perf.skip = solveSkip
+		if dt > 0 then
+			perf.fps = perf.fps + (1 / dt - perf.fps) * 0.05
+		end
 	end))
 
 	----------------------------------------------------------------
@@ -3163,6 +3428,14 @@ function M.start(userCfg)
 			end,
 			run = function()
 				cfg.Modes.DefaultMode.Enabled = not cfg.Modes.DefaultMode.Enabled
+			end,
+		},
+		{
+			text = function()
+				return "spawn near player: " .. onOff(cfg.Start.SpawnNear.Enabled)
+			end,
+			run = function()
+				cfg.Start.SpawnNear.Enabled = not cfg.Start.SpawnNear.Enabled
 			end,
 		},
 		{
@@ -3273,6 +3546,9 @@ function M.start(userCfg)
 		claim = claim,
 		actions = actions,
 		version = cfg.Version,
+		getPerf = function()
+			return perf
+		end,
 		getBodyInfo = function()
 			local lock = ""
 			if camRig.Shiftlock then
@@ -3334,6 +3610,8 @@ function M.start(userCfg)
 	api.Modes = modes
 	api.Skeleton = skeleton
 	api.Binder = binder
+	api.Ghost = ghost
+	api.Perf = perf
 	env.ExireReanimate = api
 	return api
 end
