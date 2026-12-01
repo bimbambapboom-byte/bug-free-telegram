@@ -21,6 +21,869 @@ local function __require(name)
 	return result
 end
 
+__defs["attacks/builtin"] = function(require)
+-- attacks/builtin.lua
+-- Three small attacks that exercise the system:
+--   Slash  - global (LMB), timed
+--   Spin   - only in Hover (F), timed: shows a mode-specific attack
+--   Guard  - global except Hover (Q), held: shows Hold, Exclude and movement locks
+-- Sign reminder (R6): shoulders swing around local Z, right limb goes forward with a
+-- positive angle and the left limb backward; RootJoint local Z is a yaw (positive = left).
+
+local Builtin = {}
+
+local function smooth(x)
+	return x * x * (3 - 2 * x)
+end
+
+function Builtin.register(attacks)
+	attacks:Register({
+		Id = "slash",
+		Name = "Slash",
+		Input = "MouseButton1",
+		Modes = "*",
+		Duration = 0.45,
+		Cooldown = 0.2,
+		FadeIn = 0.06,
+		FadeOut = 0.12,
+		TouchButton = true,
+		Update = function(ctx, a)
+			local k = smooth(a.alpha)
+			a:Pose("Right Shoulder", CFrame.Angles(0, 0, -1.2 + 3.4 * k))
+			a:Pose("Left Shoulder", CFrame.Angles(0, 0, 0.4 * k))
+			a:Pose("RootJoint", CFrame.Angles(0.1, 0, -0.6 + 1.2 * k))
+		end,
+	})
+
+	attacks:Register({
+		Id = "spin",
+		Name = "Spin",
+		Input = "F",
+		Modes = { "hover" },
+		Duration = 0.8,
+		Cooldown = 1.5,
+		FadeIn = 0.05,
+		FadeOut = 0.1,
+		TouchButton = true,
+		Update = function(ctx, a)
+			a:Pose("RootJoint", CFrame.Angles(0, 0, math.pi * 4 * smooth(a.alpha)))
+			a:Pose("Right Shoulder", CFrame.Angles(0, 0, 1.4))
+			a:Pose("Left Shoulder", CFrame.Angles(0, 0, -1.4))
+		end,
+	})
+
+	attacks:Register({
+		Id = "guard",
+		Name = "Guard",
+		Input = "Q",
+		Modes = "*",
+		Exclude = { "hover" },
+		Hold = true,
+		Cooldown = 0.5,
+		FadeIn = 0.1,
+		FadeOut = 0.2,
+		Lock = { Speed = 0.4, Jump = false },
+		TouchButton = true,
+		Update = function(ctx, a)
+			a:Pose("Right Shoulder", CFrame.Angles(0, 0, 1.3))
+			a:Pose("Left Shoulder", CFrame.Angles(0, 0, -1.3))
+			a:Pose("RootJoint", CFrame.Angles(0.15, 0, 0))
+		end,
+	})
+end
+
+return Builtin
+end
+
+__defs["attacks/registry"] = function(require)
+-- attacks/registry.lua
+-- Attacks are animation LAYERS on top of the active mode:
+--   * each frame the mode writes its pose first; the attack then blends its own
+--     target pose over it with a weight (fade in / main / fade out), so the
+--     mode keeps animating underneath and takes over smoothly afterwards
+--   * an attack sets targets with a:Pose(joint, offset), a:SetC0(joint, c0) and
+--     a:Slot(slot, offset); anything it does not touch stays the mode's pose
+--   * Modes = "*" works in every mode (minus Exclude), Modes = { "hover", ... }
+--     only in those. On the same input a mode-specific attack shadows a global
+--     one, then Priority, then registration order decide.
+--
+-- Attack definition:
+--   { Id, Name, Input = "MouseButton1" | "F" | Enum.KeyCode.X | { ... },
+--     Modes = "*" | { "id", ... }, Exclude = { "id", ... },
+--     Duration = seconds (omit for Hold attacks),  Hold = true (runs while the input is held),
+--     Cooldown = 0.5, CooldownFrom = "end" | "start", FadeIn = 0.08, FadeOut = 0.15,
+--     Priority = 0, Channel = "main", Interruptible = false,
+--     States = { "idle", "walk", "jump", "fall" } (default: all),
+--     Lock = { Speed = 0.4, Jump = false },  Persist = false,
+--     Slots = { ... } (declared like a mode's), TouchButton = true,
+--     OnStart = fn(ctx, a), Update = fn(ctx, a), OnEnd = fn(ctx, a, reason) }
+-- `a` has: t, alpha (0..1 for timed attacks), weight, Hold (input still held), Data,
+-- and the methods Pose, SetC0, Slot, Finish, Cancel.
+
+local Util = require("core/util")
+
+local UserInputService = game:GetService("UserInputService")
+
+local Attacks = {}
+Attacks.__index = Attacks
+
+local DIGITS = {
+	["0"] = "Zero", ["1"] = "One", ["2"] = "Two", ["3"] = "Three", ["4"] = "Four",
+	["5"] = "Five", ["6"] = "Six", ["7"] = "Seven", ["8"] = "Eight", ["9"] = "Nine",
+}
+
+-- "Key:F", "Mouse:MouseButton1", ... (nil when the value means nothing)
+local function normalizeInput(v)
+	if v == nil then
+		return nil
+	end
+	if typeof(v) == "EnumItem" then
+		if v.EnumType == Enum.KeyCode then
+			return "Key:" .. v.Name
+		end
+		if v.EnumType == Enum.UserInputType then
+			return "Mouse:" .. v.Name
+		end
+		return nil
+	end
+	if type(v) == "string" then
+		if v == "MouseButton1" or v == "MouseButton2" or v == "MouseButton3" then
+			return "Mouse:" .. v
+		end
+		local name = DIGITS[v] or string.upper(v)
+		local ok, kc = pcall(function()
+			return Enum.KeyCode[name]
+		end)
+		if ok and kc then
+			return "Key:" .. kc.Name
+		end
+		ok, kc = pcall(function()
+			return Enum.KeyCode[v]
+		end)
+		if ok and kc then
+			return "Key:" .. kc.Name
+		end
+	end
+	return nil
+end
+
+local function inputLabel(key)
+	if key == "Mouse:MouseButton1" then
+		return "LMB"
+	end
+	if key == "Mouse:MouseButton2" then
+		return "RMB"
+	end
+	return string.gsub(key, "^%a+:", "")
+end
+
+-- can `atk` run in mode `modeId`, and how specific is that (2 = named, 1 = global)
+local function allowedIn(atk, modeId)
+	if atk.ModesAll then
+		if atk.Exclude[modeId] then
+			return false, 0
+		end
+		return true, 1
+	end
+	if atk.ModeSet[modeId] then
+		return true, 2
+	end
+	return false, 0
+end
+
+----------------------------------------------------------------------
+-- a running attack
+----------------------------------------------------------------------
+local Running = {}
+Running.__index = Running
+
+-- leave the main phase and fade out
+function Running:Finish()
+	if self.phase == "active" then
+		self.phase = "out"
+		self.finishT = self.t
+		local fi = self.Def.FadeIn
+		if fi > 0 then
+			self.peak = math.min(self.t / fi, 1)
+		else
+			self.peak = 1
+		end
+	end
+end
+
+-- stop right away (OnEnd gets "cancelled")
+function Running:Cancel()
+	self.cancelled = true
+end
+
+-- target = joint rest pose * offset
+function Running:Pose(jointName, offset)
+	local joint = self._m.ctx.Joints[jointName]
+	local rest = joint.RestC0 or CFrame.new()
+	self._joints[joint] = rest * offset
+end
+
+-- target = an absolute C0
+function Running:SetC0(jointName, c0)
+	self._joints[self._m.ctx.Joints[jointName]] = c0
+end
+
+-- target slot offset (handle = parent limb * offset)
+function Running:Slot(slotName, offset)
+	self._slots[self._m.ctx.Slots[slotName]] = offset
+end
+
+----------------------------------------------------------------------
+-- manager
+----------------------------------------------------------------------
+-- cfg = Config.Attacks
+-- deps = { modes, body, skeleton, binder, isOverGui(Vector2), onRegister(def) }
+function Attacks.new(cfg, maid, deps)
+	local self = setmetatable({}, Attacks)
+	self.cfg = cfg
+	self.modes = deps.modes
+	self.body = deps.body
+	self.skeleton = deps.skeleton
+	self.binder = deps.binder
+	self.isOverGui = deps.isOverGui
+	self.onRegister = deps.onRegister
+	self.ctx = deps.modes.ctx
+	self.defs = {}
+	self.order = {}
+	self.byInput = {}
+	self.active = {}
+	self.channels = {}
+	self.hadActive = false
+	self._errors = {}
+	self.AttackStarted = Util.Signal.new()
+	self.AttackEnded = Util.Signal.new()
+	self.Registered = Util.Signal.new()
+
+	maid:Give(UserInputService.InputBegan:Connect(function(input, gpe)
+		local key = nil
+		local t = input.UserInputType
+		if t == Enum.UserInputType.Keyboard or t == Enum.UserInputType.Gamepad1 then
+			if UserInputService:GetFocusedTextBox() then
+				return
+			end
+			key = "Key:" .. input.KeyCode.Name
+		elseif t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.MouseButton3 then
+			if gpe then
+				return
+			end
+			if self.isOverGui and self.isOverGui(Vector2.new(input.Position.X, input.Position.Y)) then
+				return
+			end
+			key = "Mouse:" .. t.Name
+		end
+		if key then
+			self:_press(key)
+		end
+	end))
+	maid:Give(UserInputService.InputEnded:Connect(function(input, gpe)
+		local key = nil
+		local t = input.UserInputType
+		if t == Enum.UserInputType.Keyboard or t == Enum.UserInputType.Gamepad1 then
+			key = "Key:" .. input.KeyCode.Name
+		elseif t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.MouseButton3 then
+			key = "Mouse:" .. t.Name
+		end
+		if key then
+			self:_release(key)
+		end
+	end))
+
+	-- a mode switch cancels attacks that do not belong to the new mode (or do not persist)
+	maid:Give(deps.modes.ModeChanged:Connect(function(new)
+		for i = #self.active, 1, -1 do
+			local a = self.active[i]
+			local ok = allowedIn(a.Def, new.Id)
+			if not a.Def.Persist or not ok then
+				-- fade out instead of snapping, but report it as interrupted
+				a.interrupted = true
+				a:Finish()
+			end
+		end
+	end))
+	return self
+end
+
+function Attacks:Register(def)
+	if type(def) ~= "table" or type(def.Id) ~= "string" then
+		warn("[Exire] an attack needs a string Id")
+		return nil
+	end
+	local atk = {
+		Id = def.Id,
+		Name = def.Name or def.Id,
+		Inputs = {},
+		ModesAll = (def.Modes == nil or def.Modes == "*"),
+		ModeSet = {},
+		Exclude = {},
+		Duration = def.Duration,
+		Hold = def.Hold == true,
+		Cooldown = def.Cooldown or 0,
+		CooldownFrom = def.CooldownFrom or "end",
+		FadeIn = def.FadeIn or 0.08,
+		FadeOut = def.FadeOut or 0.15,
+		Priority = def.Priority or 0,
+		Channel = def.Channel or "main",
+		Interruptible = def.Interruptible == true,
+		States = nil,
+		Lock = def.Lock,
+		Persist = def.Persist == true,
+		Slots = def.Slots,
+		TouchButton = def.TouchButton == true,
+		OnStart = def.OnStart,
+		Update = def.Update,
+		OnEnd = def.OnEnd,
+		readyAt = 0,
+		Active = nil,
+	}
+	if type(def.Modes) == "table" then
+		for _, id in ipairs(def.Modes) do
+			atk.ModeSet[id] = true
+		end
+	end
+	if type(def.Exclude) == "table" then
+		for _, id in ipairs(def.Exclude) do
+			atk.Exclude[id] = true
+		end
+	end
+	if type(def.States) == "table" then
+		atk.States = {}
+		for _, s in ipairs(def.States) do
+			atk.States[s] = true
+		end
+	end
+	if not atk.Duration and not atk.Hold then
+		warn("[Exire] attack '" .. atk.Id .. "' has neither Duration nor Hold: using 0.5s")
+		atk.Duration = 0.5
+	end
+
+	local inputs = def.Input
+	if inputs ~= nil and (type(inputs) ~= "table" or typeof(inputs) == "EnumItem") then
+		inputs = { inputs }
+	end
+	for _, v in ipairs(inputs or {}) do
+		local key = normalizeInput(v)
+		if key then
+			atk.Inputs[#atk.Inputs + 1] = key
+		else
+			warn("[Exire] attack '" .. atk.Id .. "': unknown input '" .. tostring(v) .. "'")
+		end
+	end
+	atk.InputLabel = nil
+	if atk.Inputs[1] then
+		atk.InputLabel = inputLabel(atk.Inputs[1])
+	end
+	atk.Public = {
+		Id = atk.Id,
+		Name = atk.Name,
+		Input = atk.InputLabel,
+		Cooldown = atk.Cooldown,
+		Hold = atk.Hold,
+	}
+
+	-- replace an existing attack with the same id
+	if self.defs[atk.Id] then
+		self:_unregisterInputs(self.defs[atk.Id])
+		for i = 1, #self.order do
+			if self.order[i].Id == atk.Id then
+				table.remove(self.order, i)
+				break
+			end
+		end
+	end
+	self.defs[atk.Id] = atk
+	self.order[#self.order + 1] = atk
+	for _, key in ipairs(atk.Inputs) do
+		local list = self.byInput[key]
+		if not list then
+			list = {}
+			self.byInput[key] = list
+		end
+		list[#list + 1] = atk
+	end
+	if atk.Slots and self.onRegister then
+		self.onRegister(atk)
+	end
+	self.Registered:Fire(atk.Public)
+	return atk.Public
+end
+
+function Attacks:_unregisterInputs(atk)
+	for _, key in ipairs(atk.Inputs) do
+		local list = self.byInput[key]
+		if list then
+			for i = #list, 1, -1 do
+				if list[i] == atk then
+					table.remove(list, i)
+				end
+			end
+		end
+	end
+end
+
+----------------------------------------------------------------------
+-- starting / stopping
+----------------------------------------------------------------------
+function Attacks:_press(key)
+	local list = self.byInput[key]
+	if not list then
+		return
+	end
+	local mode = self.modes:GetCurrent()
+	if not mode then
+		return
+	end
+	-- most specific group wins, then Priority, then registration order
+	local best = nil
+	local bestSpec = 0
+	local bestPriority = -math.huge
+	for i = 1, #list do
+		local atk = list[i]
+		local ok, spec = allowedIn(atk, mode.Id)
+		if ok then
+			if spec > bestSpec or (spec == bestSpec and atk.Priority > bestPriority) then
+				best = atk
+				bestSpec = spec
+				bestPriority = atk.Priority
+			end
+		end
+	end
+	if best then
+		self:Start(best.Id, key)
+	end
+end
+
+function Attacks:_release(key)
+	for i = 1, #self.active do
+		local a = self.active[i]
+		if a.Input == key and a.Def.Hold then
+			a.Hold = false
+			a:Finish()
+		end
+	end
+end
+
+-- start an attack by id (from code, a touch button, a HUD...). Returns true when it started.
+function Attacks:Start(id, input)
+	local atk = self.defs[id]
+	if not atk then
+		return false
+	end
+	local now = os.clock()
+	if atk.Active or now < atk.readyAt then
+		return false
+	end
+	local mode = self.modes:GetCurrent()
+	if mode and not allowedIn(atk, mode.Id) then
+		return false
+	end
+	if atk.States and not atk.States[self.body:GetState()] then
+		return false
+	end
+	local cur = self.channels[atk.Channel]
+	if cur then
+		if atk.Priority > cur.Def.Priority and cur.Def.Interruptible then
+			self:_end(cur, "interrupted")
+		else
+			return false
+		end
+	end
+
+	local a = setmetatable({
+		Def = atk,
+		Id = atk.Id,
+		Input = input,
+		t = 0,
+		alpha = 0,
+		weight = 0,
+		Hold = atk.Hold,
+		phase = "active",
+		finishT = 0,
+		peak = 1,
+		cancelled = false,
+		interrupted = false,
+		Data = {},
+		_joints = {},
+		_slots = {},
+		_m = self,
+	}, Running)
+	local at = #self.active + 1
+	for i = 1, #self.active do
+		if self.active[i].Def.Priority > atk.Priority then
+			at = i
+			break
+		end
+	end
+	table.insert(self.active, at, a)
+	self.channels[atk.Channel] = a
+	atk.Active = a
+	if atk.CooldownFrom == "start" then
+		atk.readyAt = now + atk.Cooldown
+	end
+	if atk.OnStart then
+		local ok, err = pcall(atk.OnStart, self.ctx, a)
+		if not ok then
+			self:_report(atk, err)
+		end
+	end
+	self.AttackStarted:Fire(atk.Public, input or "api")
+	return true
+end
+
+-- release a held attack started from code / a touch button
+function Attacks:Release(id)
+	local atk = self.defs[id]
+	if atk and atk.Active and atk.Hold then
+		atk.Active.Hold = false
+		atk.Active:Finish()
+	end
+end
+
+function Attacks:Cancel(id)
+	local atk = self.defs[id]
+	if atk and atk.Active then
+		self:_end(atk.Active, "cancelled")
+	end
+end
+
+function Attacks:_end(a, reason)
+	local atk = a.Def
+	for i = #self.active, 1, -1 do
+		if self.active[i] == a then
+			table.remove(self.active, i)
+			break
+		end
+	end
+	if self.channels[atk.Channel] == a then
+		self.channels[atk.Channel] = nil
+	end
+	atk.Active = nil
+	if atk.CooldownFrom ~= "start" then
+		atk.readyAt = os.clock() + atk.Cooldown
+	end
+	if atk.OnEnd then
+		local ok, err = pcall(atk.OnEnd, self.ctx, a, reason)
+		if not ok then
+			self:_report(atk, err)
+		end
+	end
+	self.AttackEnded:Fire(atk.Public, reason)
+end
+
+function Attacks:_report(atk, err)
+	local key = atk.Id .. ": " .. tostring(err)
+	local n = (self._errors[key] or 0) + 1
+	self._errors[key] = n
+	if n == 1 or n % 256 == 0 then
+		warn("[Exire] attack '" .. atk.Id .. "' error x" .. n .. ": " .. tostring(err))
+	end
+end
+
+----------------------------------------------------------------------
+-- per frame: call Begin() BEFORE modes:Update and Update() AFTER it
+----------------------------------------------------------------------
+-- put the joints/slots back to the mode's own pose (what it wrote last frame)
+function Attacks:Begin()
+	if not self.hadActive then
+		return
+	end
+	for _, joint in pairs(self.skeleton.named) do
+		if joint.BaseC0 then
+			joint.C0 = joint.BaseC0
+		end
+	end
+	local slots = self.binder.slotOrder
+	for i = 1, #slots do
+		local slot = slots[i]
+		if slot.BaseOffset then
+			slot:SetOffset(slot.BaseOffset)
+		end
+	end
+end
+
+function Attacks:Update(dt)
+	local active = self.active
+	if #active == 0 then
+		self.hadActive = false
+		return
+	end
+
+	-- remember the mode's pose for this frame
+	for _, joint in pairs(self.skeleton.named) do
+		joint.BaseC0 = joint.C0
+	end
+	local slots = self.binder.slotOrder
+	for i = 1, #slots do
+		slots[i].BaseOffset = slots[i].Offset
+	end
+
+	local ctx = self.ctx
+	local snapshot = table.clone(active)
+	local speedMul = 1
+	local noJump = false
+	for i = 1, #snapshot do
+		local a = snapshot[i]
+		local atk = a.Def
+		if a.cancelled then
+			self:_end(a, "cancelled")
+		else
+			a.t = a.t + dt
+			if a.phase == "active" and atk.Duration and a.t >= atk.Duration then
+				a:Finish()
+			end
+			local w = 1
+			if a.phase == "active" then
+				if atk.FadeIn > 0 then
+					w = math.min(a.t / atk.FadeIn, 1)
+				end
+			else
+				if atk.FadeOut > 0 then
+					w = (1 - (a.t - a.finishT) / atk.FadeOut) * a.peak
+				else
+					w = 0
+				end
+			end
+			if w <= 0 and a.phase ~= "active" then
+				local reason = "finished"
+				if a.interrupted then
+					reason = "interrupted"
+				end
+				self:_end(a, reason)
+			else
+				w = math.clamp(w, 0, 1)
+				a.weight = w
+				if atk.Duration then
+					a.alpha = math.min(a.t / atk.Duration, 1)
+				end
+				table.clear(a._joints)
+				table.clear(a._slots)
+				if atk.Update then
+					local ok, err = pcall(atk.Update, ctx, a)
+					if not ok then
+						self:_report(atk, err)
+					end
+				end
+				for joint, target in pairs(a._joints) do
+					joint.C0 = joint.C0:Lerp(target, w)
+				end
+				for slot, offset in pairs(a._slots) do
+					slot:SetOffset(offset, w)
+				end
+				local lock = atk.Lock
+				if lock then
+					if lock.Speed then
+						speedMul = speedMul * (1 + (lock.Speed - 1) * w)
+					end
+					if lock.Jump == false then
+						noJump = true
+					end
+				end
+			end
+		end
+	end
+
+	-- movement locks (the mode registry puts the real values back next frame)
+	if speedMul ~= 1 then
+		self.body:SetWalkSpeed(self.body.walkSpeed * speedMul)
+	end
+	if noJump then
+		self.body:SetJumpPower(0)
+	end
+	self.hadActive = #self.active > 0
+end
+
+----------------------------------------------------------------------
+-- info for HUDs
+----------------------------------------------------------------------
+function Attacks:List()
+	local out = {}
+	for i = 1, #self.order do
+		out[i] = self.order[i].Public
+	end
+	return out
+end
+
+function Attacks:GetState(id)
+	local atk = self.defs[id]
+	if not atk then
+		return nil
+	end
+	local remaining = math.max(0, atk.readyAt - os.clock())
+	if atk.Active then
+		remaining = 0
+	end
+	return { Active = atk.Active ~= nil, Ready = atk.Active == nil and remaining <= 0, Remaining = remaining }
+end
+
+-- attacks usable in the current mode, one line for the overlay
+function Attacks:StatusLine()
+	local mode = self.modes:GetCurrent()
+	if not mode then
+		return "attacks: -"
+	end
+	local now = os.clock()
+	local parts = {}
+	for i = 1, #self.order do
+		local atk = self.order[i]
+		if allowedIn(atk, mode.Id) then
+			local label = atk.Name
+			if atk.InputLabel then
+				label = label .. "(" .. atk.InputLabel .. ")"
+			end
+			if atk.Active then
+				label = label .. " [active]"
+			elseif now < atk.readyAt then
+				label = label .. string.format(" [%.1fs]", atk.readyAt - now)
+			end
+			parts[#parts + 1] = label
+		end
+	end
+	if #parts == 0 then
+		return "attacks: none in this mode"
+	end
+	return "attacks: " .. table.concat(parts, "  ")
+end
+
+-- true when `atk` can run in `modeId` (used by the touch buttons)
+function Attacks:AllowedIn(atk, modeId)
+	local ok = allowedIn(atk, modeId)
+	return ok
+end
+
+return Attacks
+end
+
+__defs["attacks/touch"] = function(require)
+-- attacks/touch.lua
+-- On-screen attack buttons for touch devices, stacked next to the jump button.
+-- Only shown when UserInputService.TouchEnabled, only for attacks with
+-- TouchButton = true, and only while the attack is usable in the current mode.
+
+local Util = require("core/util")
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+
+local Touch = {}
+
+local function pickParent()
+	if Util.Caps.gethui then
+		local ok, ui = pcall(Util.Caps.gethui)
+		if ok and ui then
+			return ui
+		end
+	end
+	return Players.LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- returns { Contains = fn(Vector2) -> boolean } (or nil when there is nothing to show)
+function Touch.new(maid, attacks, modes)
+	if not UserInputService.TouchEnabled then
+		return nil
+	end
+	local gui = Instance.new("ScreenGui")
+	gui.Name = Util.randomString()
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 2147483646
+	gui.Parent = pickParent()
+	maid:Give(gui)
+
+	local holder = Instance.new("Frame")
+	holder.BackgroundTransparency = 1
+	holder.AnchorPoint = Vector2.new(1, 1)
+	holder.Position = UDim2.new(1, -190, 1, -100)
+	holder.Size = UDim2.new(0, 190, 0, 190)
+	holder.Parent = gui
+	local grid = Instance.new("UIGridLayout")
+	grid.CellSize = UDim2.new(0, 56, 0, 56)
+	grid.CellPadding = UDim2.new(0, 6, 0, 6)
+	grid.FillDirection = Enum.FillDirection.Horizontal
+	grid.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	grid.VerticalAlignment = Enum.VerticalAlignment.Bottom
+	grid.SortOrder = Enum.SortOrder.LayoutOrder
+	grid.Parent = holder
+
+	local buttons = {}
+	local function build()
+		for _, b in ipairs(buttons) do
+			b.button:Destroy()
+		end
+		table.clear(buttons)
+		for i, atk in ipairs(attacks.order) do
+			if atk.TouchButton then
+				local button = Instance.new("TextButton")
+				button.LayoutOrder = i
+				button.BackgroundColor3 = Color3.fromRGB(30, 30, 44)
+				button.BackgroundTransparency = 0.25
+				button.BorderSizePixel = 0
+				button.TextColor3 = Color3.new(1, 1, 1)
+				button.Font = Enum.Font.Code
+				button.TextScaled = true
+				button.Text = atk.Name
+				button.Parent = holder
+				button.InputBegan:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+						attacks:Start(atk.Id, "touch")
+					end
+				end)
+				button.InputEnded:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+						attacks:Release(atk.Id)
+					end
+				end)
+				buttons[#buttons + 1] = { button = button, atk = atk }
+			end
+		end
+	end
+	build()
+	maid:Give(attacks.Registered:Connect(build))
+
+	local alive = true
+	maid:Give(function()
+		alive = false
+	end)
+	task.spawn(function()
+		while alive do
+			local mode = modes:GetCurrent()
+			local now = os.clock()
+			for _, b in ipairs(buttons) do
+				local usable = mode ~= nil and attacks:AllowedIn(b.atk, mode.Id)
+				b.button.Visible = usable
+				if usable then
+					local remaining = b.atk.readyAt - now
+					if b.atk.Active then
+						b.button.BackgroundColor3 = Color3.fromRGB(70, 120, 200)
+						b.button.Text = b.atk.Name
+					elseif remaining > 0 then
+						b.button.BackgroundColor3 = Color3.fromRGB(60, 30, 30)
+						b.button.Text = string.format("%.1f", remaining)
+					else
+						b.button.BackgroundColor3 = Color3.fromRGB(30, 30, 44)
+						b.button.Text = b.atk.Name
+					end
+				end
+			end
+			task.wait(0.1)
+		end
+	end)
+
+	return {
+		Contains = function(p)
+			local ap = holder.AbsolutePosition
+			local size = holder.AbsoluteSize
+			return p.X >= ap.X and p.Y >= ap.Y and p.X <= ap.X + size.X and p.Y <= ap.Y + size.Y
+		end,
+	}
+end
+
+return Touch
+end
+
 __defs["body/body"] = function(require)
 -- body/body.lua
 -- One interface over the two controllers so everything else (camera, claim
@@ -2072,7 +2935,7 @@ __defs["core/config"] = function(require)
 local Config = {}
 
 Config.Defaults = {
-	Version = "0.4.0-claimfirst",
+	Version = "0.5.0-attacks",
 
 	Claim = {
 		SimRadiusPerPlayer = 1000,
@@ -2163,6 +3026,12 @@ Config.Defaults = {
 		ResetPoseOnSwitch = false,-- snap every joint to rest when a mode is entered (a mode can override with ResetPose)
 		-- StartMode = "hover",   -- used when the default mode is disabled
 		-- Register = function(modes) modes:Register({...}) end,
+	},
+
+	Attacks = {
+		LoadBuiltin = true,       -- register Slash, Spin and Guard (see attacks/builtin.lua)
+		TouchButtons = true,      -- on-screen buttons on touch devices
+		-- Register = function(attacks) attacks:Register({...}) end,
 	},
 
 	Binder = {
@@ -2740,7 +3609,7 @@ local function pickParent()
 	return Players.LocalPlayer:WaitForChild("PlayerGui")
 end
 
--- opts = { maid, claim, actions = { { text = fn, run = fn }, ... }, version, getBodyInfo = fn, getPerf = fn }
+-- opts = { maid, claim, actions = { { text = fn, run = fn }, ... }, version, getBodyInfo = fn, getPerf = fn, getAttackLine = fn }
 function Overlay.new(opts)
 	local maid = opts.maid
 	local claim = opts.claim
@@ -2803,7 +3672,8 @@ function Overlay.new(opts)
 	capsLabel.TextColor3 = Color3.fromRGB(150, 150, 165)
 
 	local summary = makeLabel(3, 30, 12)
-	local bodyLabel = makeLabel(4, 30, 12)
+	local bodyLabel = makeLabel(4, 58, 12)
+	bodyLabel.TextWrapped = true
 	bodyLabel.TextColor3 = Color3.fromRGB(170, 215, 255)
 	local perfLabel = makeLabel(5, 14, 11)
 	perfLabel.TextColor3 = Color3.fromRGB(150, 150, 165)
@@ -2882,7 +3752,7 @@ function Overlay.new(opts)
 		bodyLabel.Text = string.format(
 			"mode: %s   state: %s   physics: %s\nspeed %g  jump %g  hip %.1f  zoom %.1f%s",
 			info.modeName, info.state, info.mode, info.walk, info.jump, info.hip, info.zoom, info.lock
-		)
+		) .. "\n" .. opts.getAttackLine()
 
 		local perf = opts.getPerf()
 		perfLabel.Text = string.format(
@@ -2977,6 +3847,9 @@ local Skeleton = require("skeleton/skeleton")
 local Binder = require("skeleton/binder")
 local Rigs = require("data/rigs")
 local Registry = require("modes/registry")
+local Attacks = require("attacks/registry")
+local AttackBuiltin = require("attacks/builtin")
+local AttackTouch = require("attacks/touch")
 local Builtin = require("modes/builtin")
 local Driver = require("harness/driver")
 local Overlay = require("harness/overlay")
@@ -3001,6 +3874,7 @@ function M.start(userCfg)
 	local running = true
 	local api = {}
 	local overlay = nil
+	local touchUi = nil
 	local body = nil
 	local spawnUntil = 0
 	local currentRootCF = CFrame.new()
@@ -3031,11 +3905,16 @@ function M.start(userCfg)
 	----------------------------------------------------------------
 	-- input, camera, body
 	----------------------------------------------------------------
-	local input = Input.new(maid, {
-		isOverGui = function(p)
-			return overlay ~= nil and overlay.Contains(p)
-		end,
-	})
+	local function overGui(p)
+		if overlay ~= nil and overlay.Contains(p) then
+			return true
+		end
+		if touchUi ~= nil and touchUi.Contains(p) then
+			return true
+		end
+		return false
+	end
+	local input = Input.new(maid, { isOverGui = overGui })
 	local camRig = CameraRig.new(cfg.Camera, maid, input, function()
 		if body then
 			return body:GetPosition()
@@ -3156,6 +4035,36 @@ function M.start(userCfg)
 		end
 	end
 	modes:Start()
+
+	-- attacks: animation layers over the active mode
+	local attacks = Attacks.new(cfg.Attacks, maid, {
+		modes = modes,
+		body = body,
+		skeleton = skeleton,
+		binder = binder,
+		isOverGui = overGui,
+		onRegister = function(atk)
+			for slotName, def in pairs(atk.Slots) do
+				binder:DeclareSlot(slotName, def)
+			end
+			binder:Reresolve()
+		end,
+	})
+	maid:Give(attacks.AttackStarted:Connect(function(public, how)
+		claim:_log("attack " .. public.Name .. " (" .. tostring(how) .. ")")
+	end))
+	if cfg.Attacks.LoadBuiltin then
+		AttackBuiltin.register(attacks)
+	end
+	if type(cfg.Attacks.Register) == "function" then
+		local ok, err = pcall(cfg.Attacks.Register, attacks)
+		if not ok then
+			warn("[Exire] Attacks.Register failed: " .. tostring(err))
+		end
+	end
+	if cfg.Attacks.TouchButtons then
+		touchUi = AttackTouch.new(maid, attacks, modes)
+	end
 
 	-- who tells the claim system where each hat goes
 	local targets = cfg.Targets
@@ -3367,7 +4276,9 @@ function M.start(userCfg)
 		else
 			skeleton:SetRoot(rootCF)
 			binder:Step(claim.entries)
+			attacks:Begin()
 			modes:Update(solveAccum)
+			attacks:Update(solveAccum)
 			skeleton:Refresh()
 			local inv = rootCF:Inverse()
 			local entries = claim.entries
@@ -3549,6 +4460,9 @@ function M.start(userCfg)
 		getPerf = function()
 			return perf
 		end,
+		getAttackLine = function()
+			return attacks:StatusLine()
+		end,
 		getBodyInfo = function()
 			local lock = ""
 			if camRig.Shiftlock then
@@ -3608,6 +4522,7 @@ function M.start(userCfg)
 	api.Input = input
 	api.Driver = driver
 	api.Modes = modes
+	api.Attacks = attacks
 	api.Skeleton = skeleton
 	api.Binder = binder
 	api.Ghost = ghost
